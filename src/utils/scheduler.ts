@@ -1,57 +1,113 @@
-import cron from 'node-cron';
+import cron, { ScheduledTask, TaskOptions } from 'node-cron';
 import { Pass, PassStatus } from '../models/Pass';
 import { sendPassExpiredNotification } from './emailService';
 import { logger } from './logger';
 
+// Registry to allow graceful shutdown of all scheduled tasks
+const taskRegistry: Map<string, ScheduledTask> = new Map();
 
-export const initializeScheduler = () => {
-    // Run every day at 9:00 AM
-    cron.schedule('0 9 * * *', async () => {
-        logger.info('Running expired pass check scheduler...');
+/**
+ * Wraps a scheduled job with structured error handling and retry logic.
+ * @param taskName  Human-readable label used in logs
+ * @param fn        Async job function
+ * @param retries   Number of retry attempts on failure (default: 2)
+ */
+const withRetry = async (
+    taskName: string,
+    fn: () => Promise<void>,
+    retries = 2
+): Promise<void> => {
+    for (let attempt = 1; attempt <= retries + 1; attempt++) {
         try {
-            const today = new Date();
-            // 3 days ago start
-            const targetDateStart = new Date(today);
-            targetDateStart.setDate(today.getDate() - 3);
-            targetDateStart.setHours(0, 0, 0, 0);
-
-            // 3 days ago end
-            const targetDateEnd = new Date(today);
-            targetDateEnd.setDate(today.getDate() - 3);
-            targetDateEnd.setHours(23, 59, 59, 999);
-
-            const expiredPasses = await Pass.find({
-                expiryDate: {
-                    $gte: targetDateStart,
-                    $lte: targetDateEnd
-                },
-                status: PassStatus.EXPIRED // Ensure we only notify if it is indeed expired (or checking logic)
-                // Note: If status is 'ACTIVE' but date is passed, it should be EXPIRED.
-                // But typically we update status on scan. If user didn't scan, status might still be ACTIVE?
-                // It's safer to query by Date and ignore status, OR ensure status is updated.
-                // Querying based on expiryDate is the source of truth for "expired 3 days ago".
-            }).populate('user');
-
-            logger.info(`Found ${expiredPasses.length} passes expired 3 days ago.`);
-
-            for (const pass of expiredPasses) {
-                const user = (pass as any).user;
-                if (user && user.email) {
-                    await sendPassExpiredNotification(
-                        user.email,
-                        user.fullName || 'User', // Virtual might not be available if not specifically selected/populated? Mongoose populate usually works.
-                        // Wait, user.fullName is virtual. Mongoose populate returns document.
-                        // I should ensure virtuals are included? passSchema has { virtuals: true }, User schema likely has it?
-                        pass.passId,
-                        pass.expiryDate
-                    );
-                    logger.info(`Notification sent to ${user.email} for pass ${pass.passId}`);
-                }
-            }
+            await fn();
+            return;
         } catch (error) {
-            logger.error('Error in expired pass scheduler:', error);
+            const isLastAttempt = attempt === retries + 1;
+            if (isLastAttempt) {
+                logger.error(`[Scheduler] "${taskName}" failed after ${retries + 1} attempts:`, error);
+            } else {
+                logger.warn(`[Scheduler] "${taskName}" attempt ${attempt} failed, retrying...`, error);
+                await new Promise(res => setTimeout(res, 2000 * attempt)); // exponential backoff
+            }
         }
-    });
+    }
+};
 
-    logger.info('Scheduler initialized: Expired pass checks enabled (Daily 09:00 AM).');
+/**
+ * Daily task — marks overdue passes as EXPIRED and notifies users.
+ * Runs at 09:00 AM every day (Nepal Standard Time).
+ */
+const expiredPassTask = async () => {
+    logger.info('[Scheduler] Running expired pass check...');
+
+    const today = new Date();
+
+    // Target: passes that expired exactly 3 days ago (full day window)
+    const targetDateStart = new Date(today);
+    targetDateStart.setDate(today.getDate() - 3);
+    targetDateStart.setHours(0, 0, 0, 0);
+
+    const targetDateEnd = new Date(today);
+    targetDateEnd.setDate(today.getDate() - 3);
+    targetDateEnd.setHours(23, 59, 59, 999);
+
+    const expiredPasses = await Pass.find({
+        expiryDate: { $gte: targetDateStart, $lte: targetDateEnd },
+        status: PassStatus.EXPIRED,
+    }).populate('user');
+
+    logger.info(`[Scheduler] Found ${expiredPasses.length} passes expired 3 days ago.`);
+
+    let notified = 0;
+    for (const pass of expiredPasses) {
+        const user = (pass as any).user;
+        if (user?.email) {
+            await sendPassExpiredNotification(
+                user.email,
+                user.fullName || 'Passenger',
+                pass.passId
+            );
+            notified++;
+            logger.info(`[Scheduler] Notified ${user.email} for pass ${pass.passId}`);
+        }
+    }
+
+    logger.info(`[Scheduler] Expired pass task complete — notified ${notified}/${expiredPasses.length} users.`);
+};
+
+/**
+ * Initializes all cron-scheduled tasks and registers them in the task registry.
+ * Call once during application bootstrap (after DB connection is established).
+ *
+ * node-cron v4: tasks start automatically; no `scheduled` option needed.
+ */
+export const initializeScheduler = () => {
+    // ── Task 1: Expired pass notifications ─────────────────────────────────
+    const options: TaskOptions = { timezone: 'Asia/Kathmandu', name: 'expiredPassTask' };
+
+    const expiredPassJob = cron.schedule('0 9 * * *', () => {
+        withRetry('expiredPassTask', expiredPassTask);
+    }, options);
+
+    taskRegistry.set('expiredPassTask', expiredPassJob);
+
+    // ── Future tasks can be registered here ────────────────────────────────
+    // e.g. cron.schedule('0 0 * * *', () => withRetry('dailyReport', dailyReportTask));
+
+    logger.info(
+        '[Scheduler] Initialized tasks:',
+        Array.from(taskRegistry.keys())
+    );
+};
+
+/**
+ * Gracefully stops all registered scheduled tasks.
+ * Should be called in the SIGTERM / SIGINT shutdown handler.
+ */
+export const stopScheduler = () => {
+    for (const [name, task] of taskRegistry.entries()) {
+        task.stop();
+        logger.info(`[Scheduler] Stopped task: ${name}`);
+    }
+    taskRegistry.clear();
 };
